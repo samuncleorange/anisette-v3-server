@@ -6,7 +6,7 @@ import crypto from 'node:crypto';
 
 const ERR = { result: 'GetHeadersError', message: 'state restoration or OTP generation failed' };
 let replies = [], bodies = [];
-let verdicts = [], apple = [], made = 0, dropStart = false;
+let verdicts = [], apple = [], made = 0, dropStart = false, impatient = false;
 const backend = http.createServer(async (req, res) => {
   let b = ''; for await (const c of req) b += c;
   if (req.url.startsWith('/grandslam/')) return fakeApple(req, res, b);
@@ -34,7 +34,11 @@ backend.on('upgrade', (req, socket) => {
   const accept = crypto.createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
   socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
   const send = (o) => { const p = Buffer.from(JSON.stringify(o)); socket.write(Buffer.concat([Buffer.from([0x81, p.length]), p])); };
-  const steps = [() => send({ result: 'GiveStartProvisioningData' }), () => send({ result: 'GiveEndProvisioningData', cpim: 'Y3BpbQ==' }),
+  const steps = [() => send({ result: 'GiveStartProvisioningData' }), () => {
+    send({ result: 'GiveEndProvisioningData', cpim: 'Y3BpbQ==' });
+    // Only the phone's own session (the first) runs into the backend's time limit.
+    if (impatient) { impatient = false; steps.length = 0; setTimeout(() => { send({ result: 'Timeout' }); socket.end(Buffer.from([0x88, 0])); }, 50); }
+  },
     () => { send({ result: 'ProvisioningSuccess', adi_pb: `pb${++made}` }); socket.end(Buffer.from([0x88, 0])); }];
   socket.on('data', (d) => { if ((d[0] & 0x0f) === 1) steps.shift()?.(); });
   socket.on('error', () => {});
@@ -76,8 +80,8 @@ test('hex identifier is normalized', async () => {
 
 // The phone's side of a provisioning session through the proxy.
 const HEX = '00112233445566778899aabbccddeeff';
-function phone(v, { drop = false } = {}) {
-  verdicts = v; apple = []; made = 0; dropStart = drop;
+function phone(v, { drop = false, slow = 0 } = {}) {
+  verdicts = v; apple = []; made = 0; dropStart = drop; impatient = slow > 0;
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(url.replace('http', 'ws') + '/v3/provisioning_session');
     ws.onclose = ws.onerror = () => reject(new Error('closed without an adi.pb'));
@@ -85,8 +89,8 @@ function phone(v, { drop = false } = {}) {
       const m = JSON.parse(ev.data);
       if (m.result === 'GiveIdentifier') ws.send(JSON.stringify({ identifier: HEX }));
       else if (m.result === 'GiveStartProvisioningData') ws.send(JSON.stringify({ spim: 'x' }));
-      else if (m.result === 'GiveEndProvisioningData') ws.send(JSON.stringify({ ptm: 'x', tk: 'x' }));
-      else resolve(m.adi_pb);
+      else if (m.result === 'GiveEndProvisioningData') setTimeout(() => ws.send(JSON.stringify({ ptm: 'x', tk: 'x' })), slow);
+      else resolve(m.adi_pb ?? m.result);
     };
   });
 }
@@ -117,4 +121,19 @@ test('device ID of older SideStore versions comes from the Base64 bytes', () => 
   const d = deviceOf(Buffer.from(HEX, 'hex').toString('base64'));
   assert.equal(d.id, '00112233-4455-6677-8899-AABBCCDDEEFF');
   assert.equal(d.lu, crypto.createHash('sha256').update(Buffer.from(HEX, 'hex')).digest('hex'));
+});
+
+test('a phone too slow for the backend gets a checked identity made here', async () => {
+  assert.equal(await phone([-29004, -20970], { slow: 400 }), 'pb2');
+  assert.equal(starts(), 2);
+});
+test('a slow phone is told so when no identity can be made here', async () => {
+  assert.equal(await phone([-20970], { slow: 200, drop: true }), 'Timeout');
+});
+test('an unusable identifier is refused', async () => {
+  const answer = await new Promise((resolve) => {
+    const ws = new WebSocket(url.replace('http', 'ws') + '/v3/provisioning_session'); let n = 0;
+    ws.onmessage = (ev) => (n++ ? resolve(JSON.parse(ev.data).result) : ws.send(JSON.stringify({ identifier: 'short' })));
+  });
+  assert.equal(answer, 'InvalidIdentifier');
 });

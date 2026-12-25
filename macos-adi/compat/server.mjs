@@ -13,6 +13,10 @@
 // another server (it survives reinstalls in the Keychain) can never recover. The proxy
 // adds the code to that error.
 //
+// anisette-server-rs gives a client only 3 seconds for each provisioning step, and in the
+// last one the phone has to ask Apple and come back. The proxy talks to the phone itself
+// and is patient; if the backend gave up meanwhile, the phone gets an identity made here.
+//
 // Apple refuses about half of all new identities with -29004. Before the phone gets a
 // new adi.pb, usableIdentity() checks it and replaces it if needed. Everything else is
 // forwarded unchanged.
@@ -242,30 +246,49 @@ async function provision(ctx) {
   const need = (value, what) => { if (!value) throw new Error('Apple gave no ' + what); return value; };
   // Before the session is opened, as the backend gives it only a few seconds.
   const spim = need(grab((await post(need(ctx.urls.start, 'start URL'), {})).text, 'spim'), 'spim');
+  const backend = await backendSession(ctx.api, ctx.identifier, spim);
+  try {
+    const { text } = await post(need(ctx.urls.finish, 'finish URL'), { cpim: backend.cpim });
+    return await backend.finish(need(grab(text, 'ptm'), 'ptm'), need(grab(text, 'tk'), 'tk'));
+  } finally { backend.close(); }
+}
+
+// Runs a provisioning session on the backend up to the cpim. finish() completes it;
+// expired resolves when the backend has given up waiting for that.
+class BackendRefusal extends Error {
+  constructor(answer) { super(`backend: ${answer.message || answer.result}`); this.answer = answer; }
+}
+function backendSession(api, identifier, spim) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(ctx.api('provisioning_session').replace(/^http/, 'ws'));
-    const timer = setTimeout(() => done(reject, new Error('out of time')), Math.max(0, ctx.deadline - Date.now()));
-    const done = (f, v) => { clearTimeout(timer); try { ws.close(); } catch {} f(v); };
-    ws.onerror = ws.onclose = () => done(reject, new Error('backend closed the provisioning session'));
-    ws.onmessage = async (ev) => {
-      try {
-        const m = JSON.parse(ev.data);
-        if (m.result === 'GiveIdentifier') ws.send(JSON.stringify({ identifier: ctx.identifier }));
-        else if (m.result === 'GiveStartProvisioningData') ws.send(JSON.stringify({ spim }));
-        else if (m.result === 'GiveEndProvisioningData') {
-          const { text } = await post(need(ctx.urls.finish, 'finish URL'), { cpim: m.cpim });
-          ws.send(JSON.stringify({ ptm: need(grab(text, 'ptm'), 'ptm'), tk: need(grab(text, 'tk'), 'tk') }));
-        } else if (m.result === 'ProvisioningSuccess') done(resolve, m.adi_pb);
-        else throw new Error('provisioning: ' + (m.message || m.result));
-      } catch (e) { done(reject, e); }
+    const ws = new WebSocket(api('provisioning_session').replace(/^http/, 'ws'));
+    let over = false, expire, finished = { resolve() {}, reject() {} };
+    const expired = new Promise((r) => { expire = r; });
+    const end = (e) => { if (over) return; over = true; clearTimeout(timer); reject(e); finished.reject(e); expire(); try { ws.close(); } catch {} };
+    const timer = setTimeout(() => end(new Error('backend did not answer')), 45000);
+    ws.onclose = ws.onerror = () => end(new Error('backend closed the provisioning session'));
+    ws.onmessage = (ev) => {
+      let m; try { m = JSON.parse(ev.data); } catch { return end(new Error('backend sent no JSON')); }
+      if (m.result === 'GiveIdentifier') ws.send(JSON.stringify({ identifier }));
+      else if (m.result === 'GiveStartProvisioningData') ws.send(JSON.stringify({ spim }));
+      else if (m.result === 'GiveEndProvisioningData') resolve({
+        cpim: m.cpim, expired, isOver: () => over, close: () => end(new Error('closed')),
+        finish: (ptm, tk) => new Promise((res, rej) => {
+          if (over) return rej(new Error('backend session expired'));
+          finished = { resolve: res, reject: rej };
+          ws.send(JSON.stringify({ ptm, tk }));
+        }),
+      });
+      else if (m.result === 'ProvisioningSuccess') { finished.resolve(m.adi_pb); end(new Error('done')); }
+      else end(new BackendRefusal(m));
     };
   });
 }
 
 // api(name) gives the backend URL of a v3 endpoint. Never throws: when Apple or the
-// backend cannot be asked, the phone gets the adi.pb it made itself, as before.
-export async function usableIdentity({ api, rawIdentifier, identifier, adi_pb, log = console.log }) {
-  if (!ATTEMPTS) return adi_pb;
+// backend cannot be asked, the phone gets the adi.pb it made itself, as before. Without an
+// adi_pb it makes one first, and gives null if that fails.
+export async function usableIdentity({ api, rawIdentifier, identifier, adi_pb = null, log = console.log }) {
+  if (!ATTEMPTS && adi_pb) return adi_pb;
   const device = deviceOf(rawIdentifier);
   if (!device) return adi_pb;
   const ctx = { api, identifier, device, deadline: Date.now() + BUDGET_MS };
@@ -273,11 +296,13 @@ export async function usableIdentity({ api, rawIdentifier, identifier, adi_pb, l
   try {
     const info = JSON.parse((await request(askBackend, api('client_info'), {}, ctx.deadline)).text);
     ctx.clientInfo = info.client_info; ctx.userAgent = info.user_agent;
-    for (let n = 0; ; n++) {
+    current ??= await provision(ctx);
+    for (let n = 0; ATTEMPTS; n++) {
       if (!(await refused(ctx, current))) { log(`identity accepted by Apple after ${n} replacement(s)`); return current; }
       if (n >= ATTEMPTS) { log(`identity still refused (${REFUSED}) after ${n} replacement(s)`); return current; }
       current = await provision(ctx);
     }
+    return current;
   } catch (e) {
     log('identity check stopped: ' + e.message);
     return current;
@@ -294,41 +319,79 @@ function frame(opcode, payload) {
   return Buffer.concat([head, payload]);
 }
 
+const PHONE_WAIT_MS = 50000;
+
+// One provisioning session with a phone. The log says how far it came, without identifiers.
+async function provisionPhone(phone, api, log = console.log) {
+  const started = Date.now();
+  let step = 'waiting for the identifier';
+  const at = () => `${((Date.now() - started) / 1000).toFixed(1)}s`;
+  try {
+    phone.send({ result: 'GiveIdentifier' });
+    const rawIdentifier = (await phone.next()).identifier;
+    const identifier = normalizeIdentifier(rawIdentifier);
+    if (typeof identifier !== 'string' || Buffer.from(identifier, 'base64').length !== 16) {
+      phone.send({ result: 'InvalidIdentifier' });
+      return log('provisioning: invalid identifier');
+    }
+    step = "waiting for Apple's start data (spim) from the phone";
+    phone.send({ result: 'GiveStartProvisioningData' });
+    const { spim } = await phone.next();
+    step = 'asking the backend';
+    const backend = await backendSession(api, identifier, spim);
+    step = "waiting for Apple's end data (ptm, tk) from the phone";
+    // If the backend gives up first, start on an identity of our own right away.
+    let spare;
+    backend.expired.then(() => { if (step.startsWith('waiting')) spare = usableIdentity({ api, rawIdentifier, identifier, log }); });
+    phone.send({ result: 'GiveEndProvisioningData', cpim: backend.cpim });
+    const { ptm, tk } = await phone.next();
+    log(`provisioning: the phone finished with Apple after ${at()}${backend.isOver() ? ', too late for the backend' : ''}`);
+    step = 'finishing';
+    let adi_pb = null;
+    if (!backend.isOver()) {
+      adi_pb = await backend.finish(ptm, tk).catch((e) => { log(`provisioning: ${e.message}, making an identity here`); return null; });
+    }
+    if (adi_pb || !spare) adi_pb = await usableIdentity({ api, rawIdentifier, identifier, adi_pb, log });
+    else adi_pb = await spare;
+    if (!adi_pb) { phone.send({ result: 'Timeout' }); return log('provisioning: no identity could be made here either'); }
+    phone.send({ result: 'ProvisioningSuccess', adi_pb });
+    log(`provisioning: done after ${at()}`);
+  } catch (e) {
+    log(`provisioning stopped after ${at()} while ${step}: ${e.message}`);
+    phone.send(e.answer ?? { result: 'Timeout' });
+  }
+}
+
 function upgrade(req, socket) {
+  const path = req.url.split('?')[0];
+  if (!path.endsWith('/v3/provisioning_session')) return socket.destroy();
   const key = req.headers['sec-websocket-key'];
   if (!key) return socket.destroy();
   const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
   socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
     `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
 
-  const backend = new WebSocket(BACKEND.replace(/^http/, 'ws') + req.url);
-  const pending = [];
   let closed = false;
+  const inbox = [], waiting = [];
   const close = () => {
     if (closed) return; closed = true;
     try { socket.end(frame(0x8, Buffer.alloc(0))); } catch {}
-    try { backend.close(); } catch {}
+    for (const w of waiting.splice(0)) w.reject(new Error('the phone closed the connection'));
   };
-  backend.onopen = () => { for (const m of pending.splice(0)) backend.send(m); };
-  let rawIdentifier, checking = false;
-  const toClient = (text) => { if (!closed) socket.write(frame(0x1, Buffer.from(text))); };
-  backend.onmessage = async (ev) => {
-    const text = String(ev.data);
-    let msg; try { msg = JSON.parse(text); } catch {}
-    if (msg?.result !== 'ProvisioningSuccess' || typeof rawIdentifier !== 'string') return toClient(text);
-    checking = true; // the backend may close its side while the identity is checked
-    const api = (name) => BACKEND + req.url.split('?')[0].replace(/provisioning_session$/, name);
-    msg.adi_pb = await usableIdentity({ api, rawIdentifier, identifier: normalizeIdentifier(rawIdentifier), adi_pb: msg.adi_pb });
-    toClient(JSON.stringify(msg));
-    checking = false;
-    if (backend.readyState !== WebSocket.OPEN) close();
+  const received = (text) => {
+    let m; try { m = JSON.parse(text); } catch { m = {}; }
+    if (waiting.length) waiting.shift().resolve(m ?? {}); else inbox.push(m ?? {});
   };
-  backend.onclose = backend.onerror = () => { if (!checking) close(); };
-  const toBackend = (text) => {
-    try { rawIdentifier = JSON.parse(text).identifier ?? rawIdentifier; } catch {}
-    const t = fixIdentifier(text);
-    if (backend.readyState === WebSocket.OPEN) backend.send(t); else pending.push(t);
+  const phone = {
+    send: (o) => { if (!closed) socket.write(frame(0x1, Buffer.from(JSON.stringify(o)))); },
+    next: () => new Promise((resolve, reject) => {
+      if (inbox.length) return resolve(inbox.shift());
+      if (closed) return reject(new Error('the phone closed the connection'));
+      const timer = setTimeout(() => reject(new Error('the phone did not answer')), PHONE_WAIT_MS);
+      waiting.push({ resolve: (m) => { clearTimeout(timer); resolve(m); }, reject: (e) => { clearTimeout(timer); reject(e); } });
+    }),
   };
+  provisionPhone(phone, (name) => BACKEND + path.replace(/provisioning_session$/, name)).finally(close);
 
   let buf = Buffer.alloc(0);
   let fragments = [];
@@ -351,7 +414,7 @@ function upgrade(req, socket) {
       if (op === 0xA) continue;
       if (op === 0x1 || op === 0x2 || op === 0x0) {
         fragments.push(payload);
-        if (fin) { toBackend(Buffer.concat(fragments).toString('utf8')); fragments = []; }
+        if (fin) { received(Buffer.concat(fragments).toString('utf8')); fragments = []; }
       }
     }
   });

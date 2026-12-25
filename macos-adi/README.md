@@ -70,6 +70,17 @@ compat 代理会在把新的 adi.pb 交给手机之前,用一个随机的、不�
 - Apple 对过于频繁的 provision 会直接断开连接,遇到时等一段时间再试。
 - 不想要这个行为:给 compat 设环境变量 `IDENTITY_ATTEMPTS: "0"`。
 
+### 登录时网络断开(-1005)
+
+两种原因,看 `docker logs anisette-compat` 区分:
+
+- **没有任何 `provisioning` 日志**:手机还没连到本服务器,是手机到 Apple 那一段断了。Apple 会暂时
+  断开 provision 过于频繁的网络(按出口 IP),换蜂窝网络,或者等一段时间。
+- **`provisioning stopped after … while …`**:后面写了停在哪一步。
+
+anisette-server-rs 的每一步只等 3 秒(写死在代码里),而手机在最后一步要先去问 Apple 再回来,
+网络慢就会超时断开。compat 代理会等手机最多 50 秒,后端已过期时改用服务器自己生成的身份。
+
 ## 验证(不需要真实账号)
 
 `anitest.mjs` 会完整模拟 SideStore 的流程:通过 WebSocket provision → `get_headers` →

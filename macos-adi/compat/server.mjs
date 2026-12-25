@@ -11,8 +11,13 @@
 // "-45061" (what Dadoum reports for state it cannot use). anisette-server-rs answers
 // "state restoration or OTP generation failed" instead, so a phone holding adi.pb from
 // another server (it survives reinstalls in the Keychain) can never recover. The proxy
-// adds the code to that error. Everything else is forwarded unchanged.
+// adds the code to that error.
+//
+// Apple refuses about half of all new identities with -29004. Before the phone gets a
+// new adi.pb, usableIdentity() checks it and replaces it if needed. Everything else is
+// forwarded unchanged.
 import http from 'node:http';
+import https from 'node:https';
 import crypto from 'node:crypto';
 
 const BACKEND = (process.env.BACKEND || 'http://anisette:6969').replace(/\/$/, '');
@@ -82,6 +87,203 @@ async function forward(req, res) {
   }
 }
 
+// ---- identities Apple accepts ----
+// Since 2026-12-22 Apple refuses about half of all freshly provisioned machine
+// identities: provisioning succeeds, but the first sign-in request answers -29004
+// ("possible environment mismatch"). The verdict belongs to the adi.pb: it does not
+// change on retry and does not depend on the account. A second provisioning with the
+// same device ID is a new, independent draw.
+//
+// usableIdentity() asks Apple about a new adi.pb with a made-up account and, when it is
+// refused, provisions again until one is accepted.
+const GSA = (process.env.GSA || 'https://gsa.apple.com').replace(/\/$/, '');
+const ATTEMPTS = Number(process.env.IDENTITY_ATTEMPTS ?? 6); // 0 turns the check off
+const BUDGET_MS = Number(process.env.IDENTITY_BUDGET_MS || 30000); // the phone waits 60 s
+const REFUSED = '-29004';
+const ACCEPTED = '-20970'; // "account information was entered incorrectly": the identity passed
+
+const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+function pl(v) {
+  if (typeof v === 'boolean') return v ? '<true/>' : '<false/>';
+  if (Buffer.isBuffer(v)) return `<data>${v.toString('base64')}</data>`;
+  if (Array.isArray(v)) return `<array>${v.map(pl).join('')}</array>`;
+  if (typeof v === 'object') return `<dict>${Object.entries(v).map(([k, x]) => `<key>${esc(k)}</key>${pl(x)}`).join('')}</dict>`;
+  return `<string>${esc(v)}</string>`;
+}
+const plist = (v) => '<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" ' +
+  `"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0">${pl(v)}</plist>`;
+const grab = (xml, key) => xml.match(new RegExp(`<key>${key}</key>\\s*<(string|integer|data)>([^<]*)<`))?.[2].replace(/\s+/g, '');
+const now = () => new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+
+// The device ID and local user ID the phone sends to Apple, derived from the identifier
+// it sends here. SideStore 0.7: hex UUID, fixed local user. Older: 16 bytes in Base64.
+export function deviceOf(rawIdentifier) {
+  const hex = /^[0-9a-f]{32}$/i.test(rawIdentifier)
+    ? rawIdentifier.toUpperCase()
+    : Buffer.from(rawIdentifier, 'base64').subarray(0, 16).toString('hex').toUpperCase();
+  if (hex.length !== 32) return null;
+  const lu = /^[0-9a-f]{32}$/i.test(rawIdentifier)
+    ? '1'.padStart(64, '0')
+    : crypto.createHash('sha256').update(Buffer.from(hex, 'hex')).digest('hex');
+  return { id: hex.replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5'), lu };
+}
+
+// gsa.apple.com is signed by Apple's own root, which Node does not ship. Public certificate
+// "Apple Root CA", SHA-256 B0B1730ECBC7FF4505142C49F1295E6EDA6BCAED7E2C68C5BE91B5A11001F024.
+const APPLE_ROOT_CA = `-----BEGIN CERTIFICATE-----
+MIIEuzCCA6OgAwIBAgIBAjANBgkqhkiG9w0BAQUFADBiMQswCQYDVQQGEwJVUzET
+MBEGA1UEChMKQXBwbGUgSW5jLjEmMCQGA1UECxMdQXBwbGUgQ2VydGlmaWNhdGlv
+biBBdXRob3JpdHkxFjAUBgNVBAMTDUFwcGxlIFJvb3QgQ0EwHhcNMDYwNDI1MjE0
+MDM2WhcNMzUwMjA5MjE0MDM2WjBiMQswCQYDVQQGEwJVUzETMBEGA1UEChMKQXBw
+bGUgSW5jLjEmMCQGA1UECxMdQXBwbGUgQ2VydGlmaWNhdGlvbiBBdXRob3JpdHkx
+FjAUBgNVBAMTDUFwcGxlIFJvb3QgQ0EwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAw
+ggEKAoIBAQDkkakJH5HbHkdQ6wXtXnmELes2oldMVeyLGYne+Uts9QerIjAC6Bg+
++FAJ039BqJj50cpmnCRrEdCju+QbKsMflZ56DKRHi1vUFjczy8QPTc4UadHJGXL1
+XQ7Vf1+b8iUDulWPTV0N8WQ1IxVLFVkds5T39pyez1C6wVhQZ48ItCD3y6wsIG9w
+tj8BMIy3Q88PnT3zK0koGsj+zrW5DtleHNbLPbU6rfQPDgCSC7EhFi501TwN22IW
+q6NxkkdTVcGvL0Gz+PvjcM3mo0xFfh9Ma1CWQYnEdGILEINBhzOKgbEwWOxaBDKM
+aLOPHd5lc/9nXmW8Sdh2nzMUZaF3lMktAgMBAAGjggF6MIIBdjAOBgNVHQ8BAf8E
+BAMCAQYwDwYDVR0TAQH/BAUwAwEB/zAdBgNVHQ4EFgQUK9BpR5R2Cf70a40uQKb3
+R01/CF4wHwYDVR0jBBgwFoAUK9BpR5R2Cf70a40uQKb3R01/CF4wggERBgNVHSAE
+ggEIMIIBBDCCAQAGCSqGSIb3Y2QFATCB8jAqBggrBgEFBQcCARYeaHR0cHM6Ly93
+d3cuYXBwbGUuY29tL2FwcGxlY2EvMIHDBggrBgEFBQcCAjCBthqBs1JlbGlhbmNl
+IG9uIHRoaXMgY2VydGlmaWNhdGUgYnkgYW55IHBhcnR5IGFzc3VtZXMgYWNjZXB0
+YW5jZSBvZiB0aGUgdGhlbiBhcHBsaWNhYmxlIHN0YW5kYXJkIHRlcm1zIGFuZCBj
+b25kaXRpb25zIG9mIHVzZSwgY2VydGlmaWNhdGUgcG9saWN5IGFuZCBjZXJ0aWZp
+Y2F0aW9uIHByYWN0aWNlIHN0YXRlbWVudHMuMA0GCSqGSIb3DQEBBQUAA4IBAQBc
+NplMLXi37Yyb3PN3m/J20ncwT8EfhYOFG5k9RzfyqZtAjizUsZAS2L70c5vu0mQP
+y3lPNNiiPvl4/2vIB+x9OYOLUyDTOMSxv5pPCmv/K/xZpwUJfBdAVhEedNO3iyM7
+R6PVbyTi69G3cN8PReEnyvFteO3ntRcXqNx+IjXKJdXZD9Zr1KIkIxH3oayPc4Fg
+xhtbCS+SsvhESPBgOJ4V9T0mZyCKM2r3DYLP3uujL/lTaltkwGMzd/c6ByxW69oP
+IQ7aunMZT7XZNn/Bh1XZp5m5MkL72NVxnn6hUrcbvZNCJBIqxw8dtk2cXmPIS4AX
+UKqK1drk/NAJBzewdXUh
+-----END CERTIFICATE-----`;
+const appleAgent = new https.Agent({ ca: APPLE_ROOT_CA, keepAlive: true });
+
+export function askApple(url, { method = 'GET', headers, body }, ms) {
+  return new Promise((resolve, reject) => {
+    const tls = url.startsWith('https:');
+    const req = (tls ? https : http).request(url, {
+      method, headers: { ...headers, 'Content-Length': Buffer.byteLength(body ?? '') },
+      agent: tls ? appleAgent : undefined, signal: AbortSignal.timeout(ms),
+    }, async (res) => {
+      try {
+        const chunks = [];
+        for await (const c of res) chunks.push(c);
+        resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') });
+      } catch (e) { reject(e); }
+    });
+    req.on('error', reject);
+    req.end(body);
+  });
+}
+
+async function askBackend(url, init, ms) {
+  const r = await fetch(url, { ...init, signal: AbortSignal.timeout(ms) });
+  if (r.status === 503) throw new Error('backend busy');
+  return { status: r.status, text: await r.text() };
+}
+
+// Apple drops some of these connections and the backend answers 503 when it is busy, so
+// both are tried again, but only a little: Apple drops everything for a while after too many.
+async function request(send, url, init, deadline) {
+  for (let n = 0; ; n++) {
+    const left = deadline - Date.now();
+    if (left <= 0) throw new Error('out of time');
+    try {
+      return await send(url, init, Math.min(left, 10000));
+    } catch (e) {
+      if (n >= 2) throw e;
+      await new Promise((done) => setTimeout(done, 500 * (n + 1)));
+    }
+  }
+}
+
+function session(ctx) {
+  const headers = () => ({
+    'User-Agent': ctx.userAgent, 'Content-Type': 'text/x-xml-plist', Accept: '*/*',
+    'X-Mme-Client-Info': ctx.clientInfo, 'X-Mme-Device-Id': ctx.device.id, 'X-Apple-I-MD-LU': ctx.device.lu,
+    'X-Apple-I-SRL-NO': '0', 'X-Apple-I-Client-Time': now(), 'X-Apple-I-TimeZone': 'UTC', 'X-Apple-Locale': 'en_US',
+  });
+  const post = (url, Request) => request(askApple, url, { method: 'POST', headers: headers(), body: plist({ Header: {}, Request }) }, ctx.deadline);
+  return { headers, post };
+}
+
+// true = Apple refuses this identity, false = Apple accepts it. Throws on any other answer.
+async function refused(ctx, adi_pb) {
+  const gh = JSON.parse((await request(askBackend, ctx.api('get_headers'), {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ identifier: ctx.identifier, adi_pb }),
+  }, ctx.deadline)).text);
+  if (gh.result !== 'Headers') throw new Error('get_headers: ' + (gh.message || gh.result));
+  const cpd = {
+    'X-Apple-I-Client-Time': now(), 'X-Apple-I-MD': gh['X-Apple-I-MD'], 'X-Apple-I-MD-M': gh['X-Apple-I-MD-M'],
+    'X-Apple-I-MD-RINFO': String(gh['X-Apple-I-MD-RINFO']), 'X-Apple-I-MD-LU': ctx.device.lu, 'X-Mme-Device-Id': ctx.device.id,
+    'X-Apple-I-SRL-NO': '0', 'X-Apple-I-TimeZone': 'UTC', 'X-Apple-Locale': 'en_US',
+    loc: 'en_US', bootstrap: true, icscrec: true, pbe: false, prkgen: true, svct: 'iCloud',
+  };
+  // Only the first step of a sign-in, for a random name nobody has; no password is involved.
+  // It has to be an iCloud address: others are turned down (-1) before the identity is looked at.
+  const u = `zq${crypto.randomBytes(12).toString('hex')}@icloud.com`;
+  const A2k = crypto.randomBytes(256); A2k[0] &= 0x7f;
+  const r = await request(askApple, `${GSA}/grandslam/GsService2`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/x-xml-plist', Accept: '*/*', 'User-Agent': ctx.userAgent, 'X-Mme-Client-Info': ctx.clientInfo },
+    body: plist({ Header: { Version: '1.0.1' }, Request: { A2k, cpd, o: 'init', ps: ['s2k', 's2k_fo'], u } }),
+  }, ctx.deadline);
+  const ec = grab(r.text, 'ec');
+  if (ec !== REFUSED && ec !== ACCEPTED) throw new Error(`Apple answered HTTP ${r.status}, code ${ec}`);
+  return ec === REFUSED;
+}
+
+async function provision(ctx) {
+  const { headers, post } = session(ctx);
+  ctx.urls ??= await request(askApple, `${GSA}/grandslam/GsService2/lookup`, { headers: headers() }, ctx.deadline)
+    .then(({ text }) => ({ start: grab(text, 'midStartProvisioning'), finish: grab(text, 'midFinishProvisioning') }));
+  const need = (value, what) => { if (!value) throw new Error('Apple gave no ' + what); return value; };
+  // Before the session is opened, as the backend gives it only a few seconds.
+  const spim = need(grab((await post(need(ctx.urls.start, 'start URL'), {})).text, 'spim'), 'spim');
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(ctx.api('provisioning_session').replace(/^http/, 'ws'));
+    const timer = setTimeout(() => done(reject, new Error('out of time')), Math.max(0, ctx.deadline - Date.now()));
+    const done = (f, v) => { clearTimeout(timer); try { ws.close(); } catch {} f(v); };
+    ws.onerror = ws.onclose = () => done(reject, new Error('backend closed the provisioning session'));
+    ws.onmessage = async (ev) => {
+      try {
+        const m = JSON.parse(ev.data);
+        if (m.result === 'GiveIdentifier') ws.send(JSON.stringify({ identifier: ctx.identifier }));
+        else if (m.result === 'GiveStartProvisioningData') ws.send(JSON.stringify({ spim }));
+        else if (m.result === 'GiveEndProvisioningData') {
+          const { text } = await post(need(ctx.urls.finish, 'finish URL'), { cpim: m.cpim });
+          ws.send(JSON.stringify({ ptm: need(grab(text, 'ptm'), 'ptm'), tk: need(grab(text, 'tk'), 'tk') }));
+        } else if (m.result === 'ProvisioningSuccess') done(resolve, m.adi_pb);
+        else throw new Error('provisioning: ' + (m.message || m.result));
+      } catch (e) { done(reject, e); }
+    };
+  });
+}
+
+// api(name) gives the backend URL of a v3 endpoint. Never throws: when Apple or the
+// backend cannot be asked, the phone gets the adi.pb it made itself, as before.
+export async function usableIdentity({ api, rawIdentifier, identifier, adi_pb, log = console.log }) {
+  if (!ATTEMPTS) return adi_pb;
+  const device = deviceOf(rawIdentifier);
+  if (!device) return adi_pb;
+  const ctx = { api, identifier, device, deadline: Date.now() + BUDGET_MS };
+  let current = adi_pb;
+  try {
+    const info = JSON.parse((await request(askBackend, api('client_info'), {}, ctx.deadline)).text);
+    ctx.clientInfo = info.client_info; ctx.userAgent = info.user_agent;
+    for (let n = 0; ; n++) {
+      if (!(await refused(ctx, current))) { log(`identity accepted by Apple after ${n} replacement(s)`); return current; }
+      if (n >= ATTEMPTS) { log(`identity still refused (${REFUSED}) after ${n} replacement(s)`); return current; }
+      current = await provision(ctx);
+    }
+  } catch (e) {
+    log('identity check stopped: ' + e.message);
+    return current;
+  }
+}
+
 // ---- minimal WebSocket server side (RFC 6455, text frames) ----
 function frame(opcode, payload) {
   const len = payload.length;
@@ -108,10 +310,22 @@ function upgrade(req, socket) {
     try { backend.close(); } catch {}
   };
   backend.onopen = () => { for (const m of pending.splice(0)) backend.send(m); };
-  backend.onmessage = (ev) => { if (!closed) socket.write(frame(0x1, Buffer.from(String(ev.data)))); };
-  backend.onclose = close;
-  backend.onerror = close;
+  let rawIdentifier, checking = false;
+  const toClient = (text) => { if (!closed) socket.write(frame(0x1, Buffer.from(text))); };
+  backend.onmessage = async (ev) => {
+    const text = String(ev.data);
+    let msg; try { msg = JSON.parse(text); } catch {}
+    if (msg?.result !== 'ProvisioningSuccess' || typeof rawIdentifier !== 'string') return toClient(text);
+    checking = true; // the backend may close its side while the identity is checked
+    const api = (name) => BACKEND + req.url.split('?')[0].replace(/provisioning_session$/, name);
+    msg.adi_pb = await usableIdentity({ api, rawIdentifier, identifier: normalizeIdentifier(rawIdentifier), adi_pb: msg.adi_pb });
+    toClient(JSON.stringify(msg));
+    checking = false;
+    if (backend.readyState !== WebSocket.OPEN) close();
+  };
+  backend.onclose = backend.onerror = () => { if (!checking) close(); };
   const toBackend = (text) => {
+    try { rawIdentifier = JSON.parse(text).identifier ?? rawIdentifier; } catch {}
     const t = fixIdentifier(text);
     if (backend.readyState === WebSocket.OPEN) backend.send(t); else pending.push(t);
   };

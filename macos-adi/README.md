@@ -57,6 +57,19 @@ SideStore 0.7(SideSign)把 anisette identifier 发成 32 位十六进制字符�
 `/v3/provisioning_session` 和 `/v3/get_headers` 里的 identifier,其他请求原样转发。
 用官方 `node:22-alpine` 镜像直接运行,不需要构建。
 
+### -29004(possible environment mismatch)
+
+2026-12-22 起,Apple 会拒绝大约一半新生成的机器身份:provision 成功,但登录第一步就回 `-29004`。
+结果跟着 adi.pb 走,重试不会变,和账号、密码无关;重新 provision 一次则是一次新的机会。
+
+compat 代理会在把新的 adi.pb 交给手机之前,用一个随机的、不存在的 iCloud 地址向 Apple 试探一次
+(只走登录第一步,不涉及密码)。被拒就用同一个设备 ID 重新 provision,最多 6 次、30 秒。
+日志(`docker logs anisette-compat`)里会写 `identity accepted by Apple after N replacement(s)`。
+
+- 只对**新** provision 的身份生效,手机上已有的坏 adi.pb 要先 Reset adi.pb。
+- Apple 对过于频繁的 provision 会直接断开连接,遇到时等一段时间再试。
+- 不想要这个行为:给 compat 设环境变量 `IDENTITY_ATTEMPTS: "0"`。
+
 ## 验证(不需要真实账号)
 
 `anitest.mjs` 会完整模拟 SideStore 的流程:通过 WebSocket provision → `get_headers` →
